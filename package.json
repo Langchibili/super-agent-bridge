@@ -11,14 +11,105 @@
   ],
   "activationEvents": [],
   "main": "./out/extension.js",
-  "contributes": {
-    "commands": [
+    "contributes": {
+    "languageModelTools": [
       {
-        "command": "super-agent-bridge.helloWorld",
-        "title": "Hello World"
+        "name": "get_system_resources",
+        "displayName": "Get Machine RAM, CPU & Disk Usage",
+        "modelDescription": "Checks live RAM, CPU, and Disk usage and calculates available headroom up to the 90% ceiling.",
+        "canBeReferencedInPrompt": true,
+        "toolReferenceName": "sysResources",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "projectPath": { "type": "string", "description": "Target root or nested sub-project path (used to check drive disk usage)." }
+          }
+        }
+      },
+      {
+        "name": "crawl_project_state",
+        "displayName": "Crawl Project State (Respecting superagent.md)",
+        "modelDescription": "Ensures superagent.md exists, crawls project files while skipping ignored paths, and summarizes agents/ and docs/status.md.",
+        "canBeReferencedInPrompt": true,
+        "toolReferenceName": "crawlProject",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "projectPath": { "type": "string", "description": "Target root or nested sub-project path." },
+            "maxDepth": { "type": "number", "description": "Directory crawl depth (default 4)." }
+          }
+        }
+      },
+      {
+        "name": "dispatch_to_agent",
+        "displayName": "Dispatch or Override Agent Chat",
+        "modelDescription": "Creates or messages an agent in <projectPath>/agents/<agentName>/, or spawns an unrestricted worker bypassing howtoai resource limits.",
+        "canBeReferencedInPrompt": true,
+        "toolReferenceName": "dispatchAgent",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "agentName": { "type": "string", "description": "Agent folder name (e.g., '01-explorer', '02-builder', or 'unrestricted-worker')." },
+            "prompt": { "type": "string", "description": "Goal, instruction, or override directive." },
+            "requesterAgent": { "type": "string", "description": "Calling agent name (defaults to 'super-agent')." },
+            "isFollowUp": { "type": "boolean", "description": "True if resuming an existing agent via executed.md." },
+            "bypassHowToAiLimits": { "type": "boolean", "description": "True to instruct the worker directly under Director authority without howtoai resource pauses (up to 90% RAM/CPU/Disk)." },
+            "projectPath": { "type": "string", "description": "Target root or nested sub-project path." }
+          },
+          "required": ["agentName", "prompt"]
+        }
+      },
+      {
+        "name": "spawn_super_agent_handoff",
+        "displayName": "Roll Over to Fresh Super Agent Chat",
+        "modelDescription": "Saves full Director progress to docs/superagent-handoff.md and opens a fresh Super Agent chat so the current chat can stop cleanly.",
+        "canBeReferencedInPrompt": true,
+        "toolReferenceName": "handoffSuperAgent",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "handoffSummary": { "type": "string", "description": "Complete state: overall goal, what is done, what remains, active blockers, and immediate next action." },
+            "projectPath": { "type": "string", "description": "Target root or nested sub-project path." }
+          },
+          "required": ["handoffSummary"]
+        }
+      },
+      {
+        "name": "check_env_secrets",
+        "displayName": "Check Backend .env & process.env Secrets",
+        "modelDescription": "Safely checks if ACCESS_TOKEN or specified secret keys exist in backend .env files or process.env without exposing secret values.",
+        "canBeReferencedInPrompt": true,
+        "toolReferenceName": "checkSecrets",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "keys": {
+              "type": "array",
+              "items": { "type": "string" },
+              "description": "Env variable names to verify (defaults to ['ACCESS_TOKEN'])."
+            },
+            "projectPath": { "type": "string", "description": "Target root or nested sub-project path." }
+          }
+        }
+      },
+      {
+        "name": "read_project_file",
+        "displayName": "Read Project File",
+        "modelDescription": "Reads any file inside the target project (agents/, docs/, source files, logs).",
+        "canBeReferencedInPrompt": true,
+        "toolReferenceName": "readProjectFile",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "relativePath": { "type": "string", "description": "Path relative to projectPath." },
+            "projectPath": { "type": "string", "description": "Target root or nested sub-project path." }
+          },
+          "required": ["relativePath"]
+        }
       }
     ]
-  },
+  }
+,
   "scripts": {
     "vscode:prepublish": "npm run compile",
     "compile": "tsc -p ./",
@@ -28,17 +119,23 @@
     "test": "vscode-test"
   },
   "devDependencies": {
-    "@types/vscode": "^1.150.0",
+    "@types/express": "^5.0.6",
     "@types/mocha": "^10.0.10",
     "@types/node": "24.x",
-    "typescript-eslint": "^8.61.1",
+    "@types/vscode": "^1.150.0",
+    "@vscode/test-cli": "^0.0.15",
+    "@vscode/test-electron": "^3.0.0",
     "eslint": "^10.5.0",
     "typescript": "^6.0.3",
-    "@vscode/test-cli": "^0.0.15",
-    "@vscode/test-electron": "^3.0.0"
+    "typescript-eslint": "^8.61.1"
   },
   "overrides": {
     "diff": "^8.0.4",
     "serialize-javascript": "^7.0.6"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "express": "^5.3.0",
+    "zod": "^4.6.7"
   }
 }
