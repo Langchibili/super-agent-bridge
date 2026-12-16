@@ -274,9 +274,54 @@ import { z } from 'zod';
 const PROJECTS_ROOT = 'C:\\Users\\langson\\Desktop\\Projects';
 const TEMPLATES_DIR = path.join(PROJECTS_ROOT, '_agent-templates');
 
-// Track cumulative context chars per project to warn before ~95% token exhaustion
+// Track cumulative context chars and handoff state for each project session.
 const sessionCharTracker = new Map<string, number>();
-const CONTEXT_WARN_CHARS = 260_000; // ~65k-80k tokens; triggers proactive rollover before exhaustion
+const sessionHandoffState = new Map<
+  string,
+  { hasCompletedAtLeastOneTask: boolean; handoffCooldownUntil: number; warnedAtThreshold: boolean }
+>();
+const CONTEXT_WARN_CHARS = 200_000; // ~50k tokens, approximately 50% of available context
+const CONTEXT_HARD_LIMIT_CHARS = 380_000; // ~95k tokens, approximately 95% of available context
+const HANDOFF_COOLDOWN_MS = 60_000;
+let lastHandoffTimestamp = 0;
+
+function getSessionHandoffState(root: string) {
+  let state = sessionHandoffState.get(root);
+  if (!state) {
+    state = { hasCompletedAtLeastOneTask: false, handoffCooldownUntil: 0, warnedAtThreshold: false };
+    sessionHandoffState.set(root, state);
+  }
+  return state;
+}
+
+export function getHandoffBlockReason(
+  sessionChars: number,
+  taskCompleted: boolean,
+  hasCompletedAtLeastOneTask: boolean,
+  handoffCooldownUntil: number,
+  now: number,
+  previousHandoffTimestamp: number
+): string | undefined {
+  const hardLimitReached = sessionChars >= CONTEXT_HARD_LIMIT_CHARS;
+
+  if (sessionChars < CONTEXT_WARN_CHARS && !taskCompleted) {
+    return 'HANDOFF BLOCKED: You have used less than 50% of your session context and have not marked your current task complete. Finish your current task first—do NOT open a new chat yet.';
+  }
+
+  if (now < previousHandoffTimestamp + HANDOFF_COOLDOWN_MS || now < handoffCooldownUntil) {
+    return 'HANDOFF BLOCKED: A handoff was already attempted within the last 60 seconds. Continue in this chat.';
+  }
+
+  if (!hardLimitReached && sessionChars < CONTEXT_WARN_CHARS) {
+    return 'HANDOFF BLOCKED: You have used less than 50% of your session context. Continue in this chat until the threshold is reached.';
+  }
+
+  if (!hardLimitReached && !(taskCompleted && hasCompletedAtLeastOneTask)) {
+    return 'HANDOFF BLOCKED: You have not marked your current task complete. Finish your current task first—do NOT open a new chat yet.';
+  }
+
+  return undefined;
+}
 
 const DEFAULT_SUPERAGENT_MD = `# Super Agent Crawl & Ignore Rules
 # Add any folder names, file names, or glob-like patterns (one per line) that the Super Agent MUST ignore when crawling this project to save tokens.
@@ -323,11 +368,15 @@ function trackContextAndWarn(root: string, addedChars: number): string {
   const prev = sessionCharTracker.get(root) ?? 0;
   const next = prev + addedChars;
   sessionCharTracker.set(root, next);
+  const state = getSessionHandoffState(root);
 
-  if (next >= CONTEXT_WARN_CHARS) {
+  if (next >= CONTEXT_WARN_CHARS && !state.warnedAtThreshold) {
+    state.warnedAtThreshold = true;
     return (
-      `\n\n[⚠️ CONTEXT THRESHOLD WARNING: Cumulative session traffic for ${root} reached ~${Math.round(next / 4)} tokens. ` +
-      `Call spawn_super_agent_handoff NOW to roll over into a fresh Super Agent chat before hitting 95% token exhaustion, then STOP responding in this chat.]`
+      `\n\n[CONTEXT THRESHOLD WARNING: Cumulative session traffic for ${root} reached at least 50% of available context ` +
+      `(~${Math.round(next / 4)} tokens). Finish the current task before considering a handoff. ` +
+      `A handoff is allowed only after the current task is complete and this threshold is reached, or at the 95% hard ceiling. ` +
+      `Never hand off at chat start or during unfinished work; the 60-second cooldown also applies.]`
     );
   }
   return '';
@@ -599,21 +648,49 @@ async function dispatchToAgent(
 // 4. Context Rollover: Open a Fresh Super Agent Chat & Retire Current Session
 async function spawnSuperAgentHandoff(
   handoffSummary: string,
+  taskCompleted: boolean,
   projectPath?: string
 ): Promise<string> {
   const root = resolveProjectRoot(projectPath);
+  const now = Date.now();
+  const state = getSessionHandoffState(root);
+  const sessionChars = sessionCharTracker.get(root) ?? 0;
+
+  if (taskCompleted) {
+    state.hasCompletedAtLeastOneTask = true;
+  }
+
+  const blockReason = getHandoffBlockReason(
+    sessionChars,
+    taskCompleted,
+    state.hasCompletedAtLeastOneTask,
+    state.handoffCooldownUntil,
+    now,
+    lastHandoffTimestamp
+  );
+  if (blockReason) {
+    return blockReason;
+  }
+
+  lastHandoffTimestamp = now;
+  state.handoffCooldownUntil = now + HANDOFF_COOLDOWN_MS;
   const docsDir = path.join(root, 'docs');
   fs.mkdirSync(docsDir, { recursive: true });
 
   const handoffPath = path.join(docsDir, 'superagent-handoff.md');
-  const timestamp = new Date().toISOString();
+  const timestamp = new Date(now).toISOString();
   fs.writeFileSync(
     handoffPath,
     `# Super Agent Context Rollover Handoff\nGenerated: ${timestamp}\nProject: ${root}\n\n${handoffSummary}\n`,
     'utf-8'
   );
 
-  // Reset counter for the new session
+  // Reset session counters after the new chat has been opened successfully.
+  sessionHandoffState.set(root, {
+    hasCompletedAtLeastOneTask: false,
+    handoffCooldownUntil: now + HANDOFF_COOLDOWN_MS,
+    warnedAtThreshold: false
+  });
   sessionCharTracker.set(root, 0);
 
   await vscode.commands.executeCommand('workbench.action.chat.newChat');
@@ -754,9 +831,17 @@ export function activate(context: vscode.ExtensionContext) {
     }),
     vscode.lm.registerTool('spawn_super_agent_handoff', {
       async invoke(
-        options: vscode.LanguageModelToolInvocationOptions<{ handoffSummary: string; projectPath?: string }>
+        options: vscode.LanguageModelToolInvocationOptions<{
+          handoffSummary: string;
+          taskCompleted: boolean;
+          projectPath?: string;
+        }>
       ) {
-        const res = await spawnSuperAgentHandoff(options.input.handoffSummary, options.input.projectPath);
+        const res = await spawnSuperAgentHandoff(
+          options.input.handoffSummary,
+          options.input.taskCompleted,
+          options.input.projectPath
+        );
         return new vscode.LanguageModelToolResult([new vscode.LanguageModelTextPart(res)]);
       }
     }),
@@ -826,10 +911,10 @@ export function activate(context: vscode.ExtensionContext) {
 
   mcpServer.tool(
     'spawn_super_agent_handoff',
-    'Saves Director state to docs/superagent-handoff.md and opens a fresh Super Agent chat so the old chat stops cleanly.',
-    { handoffSummary: z.string(), projectPath: z.string().optional() },
-    async ({ handoffSummary, projectPath }) => ({
-      content: [{ type: 'text', text: await spawnSuperAgentHandoff(handoffSummary, projectPath) }]
+    'Saves Director state and opens a fresh chat only after the current task is complete and at least 50% of context is used, or at the 95% hard ceiling. Enforces a 60-second cooldown.',
+    { handoffSummary: z.string(), taskCompleted: z.boolean(), projectPath: z.string().optional() },
+    async ({ handoffSummary, taskCompleted, projectPath }) => ({
+      content: [{ type: 'text', text: await spawnSuperAgentHandoff(handoffSummary, taskCompleted, projectPath) }]
     })
   );
 

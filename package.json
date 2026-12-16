@@ -9,7 +9,9 @@
   "categories": [
     "Other"
   ],
-  "activationEvents": [],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
   "main": "./out/extension.js",
     "contributes": {
     "languageModelTools": [
@@ -69,9 +71,10 @@
           "type": "object",
           "properties": {
             "handoffSummary": { "type": "string", "description": "Complete state: overall goal, what is done, what remains, active blockers, and immediate next action." },
+            "taskCompleted": { "type": "boolean", "description": "True only after finishing the current active task." },
             "projectPath": { "type": "string", "description": "Target root or nested sub-project path." }
           },
-          "required": ["handoffSummary"]
+          "required": ["handoffSummary", "taskCompleted"]
         }
       },
       {
