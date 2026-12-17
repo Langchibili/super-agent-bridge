@@ -283,6 +283,7 @@ const sessionHandoffState = new Map<
 const CONTEXT_WARN_CHARS = 200_000; // ~50k tokens, approximately 50% of available context
 const CONTEXT_HARD_LIMIT_CHARS = 380_000; // ~95k tokens, approximately 95% of available context
 const HANDOFF_COOLDOWN_MS = 60_000;
+const AGENT_WAIT_POLL_MS = 3_000;
 let lastHandoffTimestamp = 0;
 
 function getSessionHandoffState(root: string) {
@@ -396,6 +397,185 @@ function resolveProjectRoot(projectPath?: string): string {
     throw new Error('No workspace folder is open in VS Code and no projectPath was provided.');
   }
   return openRoot;
+}
+
+function normalizeAgentFolderName(agentName: string): string {
+  return agentName.trim().replace(/[^a-zA-Z0-9_-]/g, '-');
+}
+
+function normalizeStatusLine(line: string): string {
+  return line.trim().replace(/^(?:#{1,6}\s*|[-*]\s*)+/, '').trim();
+}
+
+function isStatusLine(line: string): boolean {
+  return /^(?:STATUS\s*:|ASKED\s*\/|DONE\b|PARTIAL\b|BLOCKED\b|FAILED\b|IN\s+PROGRESS\b)/i.test(line);
+}
+
+export function hasCompletionEntry(content: string): boolean {
+  const statusLines = content
+    .split(/\r?\n/)
+    .map(normalizeStatusLine)
+    .filter(isStatusLine);
+  const latestStatus = statusLines[statusLines.length - 1] ?? '';
+  return /^(?:DONE\b|ASKED\s*\/\s*DONE\s*\/\s*EVIDENCE\b|STATUS\s*:\s*DONE\b)/i.test(latestStatus);
+}
+
+export function hasAgentCompletionEntry(content: string, agentName: string): boolean {
+  const expectedAgentName = normalizeAgentFolderName(agentName).toLowerCase();
+  let latestStatus: string | undefined;
+  let inAgentEntry = false;
+
+  for (const rawLine of content.split(/\r?\n/)) {
+    const line = normalizeStatusLine(rawLine);
+    const agentMatch = line.match(/^AGENT\s*:\s*(.+)$/i);
+    if (agentMatch) {
+      inAgentEntry = normalizeAgentFolderName(agentMatch[1]).toLowerCase() === expectedAgentName;
+      latestStatus = undefined;
+    } else if (inAgentEntry && isStatusLine(line)) {
+      latestStatus = line;
+    }
+  }
+
+  return latestStatus !== undefined && /^(?:DONE\b|ASKED\s*\/\s*DONE\s*\/\s*EVIDENCE\b|STATUS\s*:\s*DONE\b)/i.test(latestStatus);
+}
+
+interface AgentCompletionFile {
+  filePath: string;
+  modifiedAt: number;
+  content: string;
+}
+
+interface AgentDispatchMarker {
+  timestamp: number;
+  executedLength: number;
+  responseLength: number;
+}
+
+function getAgentCompletionFile(
+  root: string,
+  folderName: string,
+  requesterFolderName: string
+): AgentCompletionFile | undefined {
+  const agentDir = path.join(root, 'agents', folderName);
+  const markerPath = path.join(agentDir, '.pending-since');
+  if (!fs.existsSync(markerPath)) {
+    return undefined;
+  }
+
+  const parsedMarker: unknown = JSON.parse(fs.readFileSync(markerPath, 'utf-8'));
+  if (!parsedMarker || typeof parsedMarker !== 'object') {
+    throw new Error(`Invalid dispatch timestamp in ${markerPath}.`);
+  }
+  const marker = parsedMarker as AgentDispatchMarker;
+  if (
+    !Number.isFinite(marker.timestamp) ||
+    !Number.isInteger(marker.executedLength) ||
+    marker.executedLength < 0 ||
+    !Number.isInteger(marker.responseLength) ||
+    marker.responseLength < 0
+  ) {
+    throw new Error(`Invalid dispatch timestamp in ${markerPath}.`);
+  }
+
+  const candidates = [
+    {
+      filePath: path.join(agentDir, 'executed.md'),
+      previousLength: marker.executedLength,
+      isValid: hasCompletionEntry
+    },
+    {
+      filePath: path.join(root, 'agents', requesterFolderName, 'response.md'),
+      previousLength: marker.responseLength,
+      isValid: (content: string) => hasAgentCompletionEntry(content, folderName)
+    }
+  ];
+
+  const completedFiles = candidates
+    .filter(({ filePath }) => fs.existsSync(filePath))
+    .map(({ filePath, previousLength, isValid }) => {
+      const stat = fs.statSync(filePath);
+      if (stat.mtimeMs <= marker.timestamp) {
+        return undefined;
+      }
+      const content = fs.readFileSync(filePath, 'utf-8');
+      const newContent = content.slice(previousLength);
+      return isValid(newContent)
+        ? { filePath, modifiedAt: stat.mtimeMs, content: newContent }
+        : undefined;
+    })
+    .filter((entry): entry is AgentCompletionFile => entry !== undefined);
+
+  return completedFiles.sort((a, b) => b.modifiedAt - a.modifiedAt)[0];
+}
+
+async function waitForAgents(
+  agentNames: string[],
+  requesterAgent = 'super-agent',
+  timeoutSeconds = 300,
+  projectPath?: string
+): Promise<string> {
+  if (!Array.isArray(agentNames) || agentNames.length === 0) {
+    throw new Error('agentNames must contain at least one dispatched agent folder name.');
+  }
+  if (!Number.isInteger(timeoutSeconds) || timeoutSeconds < 1 || timeoutSeconds > 900) {
+    throw new Error('timeoutSeconds must be an integer between 1 and 900.');
+  }
+
+  const root = resolveProjectRoot(projectPath);
+  const agentsRoot = path.join(root, 'agents');
+  if (!fs.existsSync(agentsRoot)) {
+    throw new Error(`No agents/ folder found in ${root}.`);
+  }
+
+  const availableFolders = fs.readdirSync(agentsRoot, { withFileTypes: true })
+    .filter((entry) => entry.isDirectory())
+    .map((entry) => entry.name);
+  const folderNames = agentNames.map((agentName) => {
+    const normalizedName = normalizeAgentFolderName(agentName);
+    const matchedFolder = availableFolders.find(
+      (folderName) => folderName.toLowerCase() === normalizedName.toLowerCase()
+    );
+    if (!matchedFolder) {
+      throw new Error(`Dispatched agent folder "${agentName}" was not found in ${agentsRoot}.`);
+    }
+    return matchedFolder;
+  });
+  const requesterFolderName = normalizeAgentFolderName(requesterAgent);
+  if (!requesterFolderName) {
+    throw new Error('requesterAgent must be a non-empty agent folder name.');
+  }
+
+  const deadline = Date.now() + timeoutSeconds * 1_000;
+  let completions: Array<{ folderName: string; completion?: AgentCompletionFile }>;
+  do {
+    completions = folderNames.map((folderName) => ({
+      folderName,
+      completion: getAgentCompletionFile(root, folderName, requesterFolderName)
+    }));
+    if (completions.every(({ completion }) => completion !== undefined)) {
+      return [
+        `All ${completions.length} dispatched agent(s) completed.`,
+        ...completions.map(({ folderName, completion }) => {
+          const result = completion!;
+          const latestEntry = result.content.length > 10_000
+            ? `...[earlier content omitted]\n${result.content.slice(-10_000)}`
+            : result.content;
+          return `\n--- ${folderName} (${path.relative(root, result.filePath)}) ---\n${latestEntry}`;
+        })
+      ].join('\n');
+    }
+
+    const remainingMs = deadline - Date.now();
+    if (remainingMs <= 0) {
+      break;
+    }
+    await new Promise((resolve) => setTimeout(resolve, Math.min(AGENT_WAIT_POLL_MS, remainingMs)));
+  } while (Date.now() < deadline);
+
+  const pending = completions
+    .filter(({ completion }) => completion === undefined)
+    .map(({ folderName }) => folderName);
+  return `Timed out after ${timeoutSeconds} seconds waiting for: ${pending.join(', ')}. These agents are not verified complete; call wait_for_agents again for the remaining agents.`;
 }
 
 // 1. Live System RAM, CPU, and Disk Telemetry (up to 90% ceiling)
@@ -559,7 +739,11 @@ async function dispatchToAgent(
   projectPath?: string
 ): Promise<string> {
   const root = resolveProjectRoot(projectPath);
-  const safeName = agentName.trim().replace(/[^a-zA-Z0-9_-]/g, '-');
+  const safeName = normalizeAgentFolderName(agentName);
+  const requesterFolderName = normalizeAgentFolderName(requesterAgent);
+  if (!requesterFolderName) {
+    throw new Error('requesterAgent must be a non-empty agent folder name.');
+  }
   const agentsRoot = path.join(root, 'agents');
   fs.mkdirSync(agentsRoot, { recursive: true });
 
@@ -580,7 +764,7 @@ async function dispatchToAgent(
   const defaultFiles: Record<string, string> = {
     'context.md': fs.existsSync(path.join(TEMPLATES_DIR, folderName, 'role.md'))
       ? fs.readFileSync(path.join(TEMPLATES_DIR, folderName, 'role.md'), 'utf-8')
-      : `# Role: ${folderName}\n\nMission: Execute tasks assigned by the Director (${requesterAgent}) for ${root}.\n`,
+      : `# Role: ${folderName}\n\nMission: Execute tasks assigned by the Director (${requesterFolderName}) for ${root}.\n`,
     'tasks.md': `# Tasks for ${folderName}\n\n`,
     'executed.md': `# Executed Log: ${folderName}\n\n`,
     'requested.md': `# Requests to ${folderName}\n\n`,
@@ -600,9 +784,19 @@ async function dispatchToAgent(
   const timestamp = new Date().toISOString();
   fs.appendFileSync(
     path.join(agentDir, 'requested.md'),
-    `\n## [${timestamp}] From ${requesterAgent} (${isFollowUp ? 'Follow-Up' : 'Directive'}${bypassHowToAiLimits ? ' | DIRECTOR RESOURCE OVERRIDE' : ''})\n${prompt}\n`,
+    `\n## [${timestamp}] From ${requesterFolderName} (${isFollowUp ? 'Follow-Up' : 'Directive'}${bypassHowToAiLimits ? ' | DIRECTOR RESOURCE OVERRIDE' : ''})\n${prompt}\n`,
     'utf-8'
   );
+
+  const responsePath = path.join(agentsRoot, requesterFolderName, 'response.md');
+  const dispatchMarker: AgentDispatchMarker = {
+    timestamp: Date.now(),
+    executedLength: fs.readFileSync(path.join(agentDir, 'executed.md'), 'utf-8').length,
+    responseLength: fs.existsSync(responsePath)
+      ? fs.readFileSync(responsePath, 'utf-8').length
+      : 0
+  };
+  fs.writeFileSync(path.join(agentDir, '.pending-since'), JSON.stringify(dispatchMarker), 'utf-8');
 
   // Open a fresh Copilot chat session and rename it to folderName
   await vscode.commands.executeCommand('workbench.action.chat.newChat');
@@ -627,18 +821,20 @@ async function dispatchToAgent(
     : `\nFollow your role files (${fileRefs.join(', ')}). If howtoai resource limits cause a pause even though machine usage is under 90%, report immediately in executed.md so the Director can override.\n`;
 
   const fullPrompt = [
+    `[SUB-AGENT ISOLATION LOCK — YOU ARE NOT THE DIRECTOR]: You are specialist agent '${folderName}'. You are STRICTLY FORBIDDEN from calling dispatch_to_agent / #dispatchAgent or spawn_super_agent_handoff / #handoffSuperAgent . Complete ONLY your assigned task directly in your workspace, write evidence to agents/${folderName}/executed.md, and write your result to agents/${requesterFolderName}/response.md.`,
     `You are **${folderName}** working in \`${root}\`.`,
     isFollowUp
       ? `Resume your work: search \`agents/${folderName}/executed.md\` first (DONE = skip, PARTIAL = continue, absent = do it), then handle the latest entry in \`agents/${folderName}/requested.md\`.`
       : `Review ${fileRefs.join(', ')} and execute the directive below.`,
     overrideBanner,
     `DIRECTIVE:\n${prompt}`,
-    `\nWhen done, append verifiable evidence (ASKED / DONE / EVIDENCE) to \`agents/${folderName}/executed.md\` and write your completion reply to \`agents/${requesterAgent}/response.md\` (or \`agents/${folderName}/response.md\`).`
+    `\nWhen done, append verifiable evidence (ASKED / DONE / EVIDENCE) and a final \`STATUS: DONE\` entry to \`agents/${folderName}/executed.md\`. In \`agents/${requesterFolderName}/response.md\`, add a completion entry with \`AGENT: ${folderName}\` and \`STATUS: DONE\`.`
   ].join('\n');
 
   await vscode.commands.executeCommand('workbench.action.chat.open', {
     query: fullPrompt,
-    isPartialQuery: false
+    isPartialQuery: false,
+    mode: 'agent'
   });
 
   const warn = trackContextAndWarn(root, fullPrompt.length);
@@ -791,7 +987,7 @@ function readProjectFile(relativePath: string, projectPath?: string): string {
 }
 
 export function activate(context: vscode.ExtensionContext) {
-  // 1. Register All 6 Director Tools for GitHub Copilot
+  // 1. Register All 7 Director Tools for GitHub Copilot
   context.subscriptions.push(
     vscode.lm.registerTool('get_system_resources', {
       async invoke(options: vscode.LanguageModelToolInvocationOptions<{ projectPath?: string }>) {
@@ -829,6 +1025,24 @@ export function activate(context: vscode.ExtensionContext) {
         return new vscode.LanguageModelToolResult([new vscode.LanguageModelTextPart(res)]);
       }
     }),
+    vscode.lm.registerTool('wait_for_agents', {
+      async invoke(
+        options: vscode.LanguageModelToolInvocationOptions<{
+          agentNames: string[];
+          requesterAgent?: string;
+          timeoutSeconds?: number;
+          projectPath?: string;
+        }>
+      ) {
+        const res = await waitForAgents(
+          options.input.agentNames,
+          options.input.requesterAgent ?? 'super-agent',
+          options.input.timeoutSeconds ?? 300,
+          options.input.projectPath
+        );
+        return new vscode.LanguageModelToolResult([new vscode.LanguageModelTextPart(res)]);
+      }
+    }),
     vscode.lm.registerTool('spawn_super_agent_handoff', {
       async invoke(
         options: vscode.LanguageModelToolInvocationOptions<{
@@ -859,7 +1073,7 @@ export function activate(context: vscode.ExtensionContext) {
     })
   );
 
-  // 2. Expose All 6 Tools via Local HTTP MCP Server for Claude Code
+  // 2. Expose All 7 Tools via Local HTTP MCP Server for Claude Code
   const app = express();
   app.use(express.json());
 
@@ -902,6 +1116,30 @@ export function activate(context: vscode.ExtensionContext) {
             requesterAgent ?? 'super-agent',
             isFollowUp ?? false,
             bypassHowToAiLimits ?? false,
+            projectPath
+          )
+        }
+      ]
+    })
+  );
+
+  mcpServer.tool(
+    'wait_for_agents',
+    'Waits for dispatched agents to update executed.md or response.md after their dispatch marker with a verified completion entry.',
+    {
+      agentNames: z.array(z.string()).min(1),
+      requesterAgent: z.string().optional(),
+      timeoutSeconds: z.number().int().min(1).max(900).optional(),
+      projectPath: z.string().optional()
+    },
+    async ({ agentNames, requesterAgent, timeoutSeconds, projectPath }) => ({
+      content: [
+        {
+          type: 'text',
+          text: await waitForAgents(
+            agentNames,
+            requesterAgent ?? 'super-agent',
+            timeoutSeconds ?? 300,
             projectPath
           )
         }

@@ -1,5 +1,9 @@
 import * as assert from 'assert';
-import { getHandoffBlockReason } from '../extension';
+import {
+	hasAgentCompletionEntry,
+	hasCompletionEntry,
+	getHandoffBlockReason
+} from '../extension';
 
 // You can import and use all API from the 'vscode' module
 // as well as import your extension to test it
@@ -32,5 +36,27 @@ suite('Extension Test Suite', () => {
 	test('handoff guard allows completed tasks at 50% and emergency handoff at 95%', () => {
 		assert.strictEqual(getHandoffBlockReason(200_000, true, true, 0, 100_000, 0), undefined);
 		assert.strictEqual(getHandoffBlockReason(380_000, false, false, 0, 100_000, 0), undefined);
+	});
+
+	test('completion detection requires the latest status to be done', () => {
+		assert.strictEqual(hasCompletionEntry('STATUS: DONE\nEvidence verified.'), true);
+		assert.strictEqual(hasCompletionEntry('## ASKED / DONE / EVIDENCE: tests passed'), true);
+		assert.strictEqual(hasCompletionEntry('STATUS: DONE\nSTATUS: PARTIAL'), false);
+		assert.strictEqual(hasCompletionEntry('Work is DONE, but no completion status was recorded.'), false);
+	});
+
+	test('response completion is attributed to the requested agent', () => {
+		assert.strictEqual(
+			hasAgentCompletionEntry('AGENT: 01-documenter\nSTATUS: DONE\nEvidence recorded.', '01-documenter'),
+			true
+		);
+		assert.strictEqual(
+			hasAgentCompletionEntry('AGENT: 02-builder\nSTATUS: DONE\nAGENT: 01-documenter\nSTATUS: PARTIAL', '01-documenter'),
+			false
+		);
+		assert.strictEqual(
+			hasAgentCompletionEntry('AGENT: 02-builder\nSTATUS: DONE', '01-documenter'),
+			false
+		);
 	});
 });

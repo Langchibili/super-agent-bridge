@@ -62,6 +62,27 @@
         }
       },
       {
+        "name": "wait_for_agents",
+        "displayName": "Wait for Dispatched Agents",
+        "modelDescription": "Blocks until every dispatched agent has written a fresh completion entry to executed.md or response.md, or the timeout is reached.",
+        "canBeReferencedInPrompt": true,
+        "toolReferenceName": "waitForAgents",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "agentNames": {
+              "type": "array",
+              "items": { "type": "string" },
+              "description": "Dispatched agent folder names to wait for."
+            },
+            "requesterAgent": { "type": "string", "description": "Requester folder name (defaults to 'super-agent')." },
+            "timeoutSeconds": { "type": "integer", "minimum": 1, "maximum": 900, "default": 300 },
+            "projectPath": { "type": "string", "description": "Target root or nested sub-project path." }
+          },
+          "required": ["agentNames"]
+        }
+      },
+      {
         "name": "spawn_super_agent_handoff",
         "displayName": "Roll Over to Fresh Super Agent Chat",
         "modelDescription": "Saves full Director progress to docs/superagent-handoff.md and opens a fresh Super Agent chat so the current chat can stop cleanly.",
